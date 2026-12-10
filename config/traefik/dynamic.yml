@@ -1,0 +1,74 @@
+# =============================================================================
+# Traefik v3 Dynamic Routing Configuration (Go Template File Provider)
+# Routes traffic over the isolated `hermes-edge` (172.30.0.0/24) bridge network:
+#   - hermes.<HERMES_DOMAIN>  -> http://hermes:9120  (Webapp / Dashboard + WS)
+#   - api.<HERMES_DOMAIN>     -> http://hermes:8642  (OpenAI-Compatible API)
+# =============================================================================
+
+http:
+  middlewares:
+    security-headers:
+      headers:
+        customFrameOptionsValue: "SAMEORIGIN"
+        contentTypeNosniff: true
+        browserXssFilter: true
+        referrerPolicy: "strict-origin-when-cross-origin"
+        # HSTS is automatically emitted only on HTTPS (`websecure`) responses
+        # because forceSTSHeader is intentionally omitted.
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        stsPreload: false
+        customResponseHeaders:
+          X-Permitted-Cross-Domain-Policies: "none"
+
+  routers:
+    # --- HTTP Entrypoint (local testing / pre-TLS) ---------------------------
+    hermes-webapp-http:
+      entryPoints:
+        - web
+      rule: 'Host(`hermes.{{ env "HERMES_DOMAIN" | default "localhost" }}`)'
+      middlewares:
+        - security-headers
+      service: hermes-webapp
+
+    hermes-api-http:
+      entryPoints:
+        - web
+      rule: 'Host(`api.{{ env "HERMES_DOMAIN" | default "localhost" }}`)'
+      middlewares:
+        - security-headers
+      service: hermes-api
+
+    # --- HTTPS Entrypoint (production TLS; uncomment certResolver with ACME) -
+    hermes-webapp-https:
+      entryPoints:
+        - websecure
+      rule: 'Host(`hermes.{{ env "HERMES_DOMAIN" | default "localhost" }}`)'
+      middlewares:
+        - security-headers
+      tls: {}
+        # certResolver: letsencrypt
+      service: hermes-webapp
+
+    hermes-api-https:
+      entryPoints:
+        - websecure
+      rule: 'Host(`api.{{ env "HERMES_DOMAIN" | default "localhost" }}`)'
+      middlewares:
+        - security-headers
+      tls: {}
+        # certResolver: letsencrypt
+      service: hermes-api
+
+  services:
+    hermes-webapp:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://hermes:9120"
+
+    hermes-api:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://hermes:8642"

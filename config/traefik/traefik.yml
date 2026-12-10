@@ -1,0 +1,44 @@
+# =============================================================================
+# Traefik v3 Static Configuration (File Provider Only - No Docker Socket)
+# =============================================================================
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+api:
+  dashboard: false
+  insecure: false
+
+log:
+  level: INFO
+
+accessLog: {}
+
+entryPoints:
+  web:
+    address: ":80"
+    # Production HTTPS: uncomment once certificatesResolvers.letsencrypt is enabled
+    # and HERMES_DOMAIN resolves to this host.
+    # http:
+    #   redirections:
+    #     entryPoint:
+    #       to: websecure
+    #       scheme: https
+    #       permanent: true
+  websecure:
+    address: ":443"
+
+# Production Let's Encrypt ACME resolver (uncomment and set your real email):
+# certificatesResolvers:
+#   letsencrypt:
+#     acme:
+#       email: ops@example.com
+#       storage: /letsencrypt/acme.json
+#       httpChallenge:
+#         entryPoint: web
+
+providers:
+  file:
+    directory: /etc/traefik/dynamic
+    watch: true
