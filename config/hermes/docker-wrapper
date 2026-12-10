@@ -1,0 +1,487 @@
+#!/bin/sh
+# =============================================================================
+# Hermes Agent - Restricted Docker CLI Wrapper
+# Mounted read-only at /usr/local/bin/docker:ro (ahead of /opt/data/.local/bin
+# and /usr/bin on container PATH; outside writable /opt/data).
+# =============================================================================
+# Security controls enforced on top of docker-socket-proxy:
+#   1. Scrubs caller daemon/compose override environment variables and enforces
+#      DOCKER_HOST=tcp://docker-socket-proxy:2375.
+#   2. Resolves real binary only from /usr/bin/docker or /bin/docker (skips
+#      /usr/local/bin/docker, /opt/data/.local/bin/docker, and $0).
+#   3. Permits only:
+#        - docker compose [safe-compose-opts] up|down|ps|logs|exec|config [args]
+#        - docker ps|inspect|exec|logs|version [args]
+#        - docker --version
+#   4. Enforces /apps/*-only canonical paths (via realpath -e) for every
+#      compose -f/--file, --project-directory, default cwd project dir, and
+#      --env-file (including on docker exec / docker compose exec).
+#   5. Rejects stdin compose files (-f -), post-subcommand compose path flags,
+#      and compose files containing host-escape directives (privileged, host
+#      namespaces, docker.sock, cap_add, devices, security_opt).
+#   6. Blocks privilege/mount/host-namespace flags, root/GID-0 exec, --build,
+#      --rmi, and volume deletion (-v / --volumes).
+# =============================================================================
+
+set -eu
+
+ALLOWED_APPS_ROOT="/apps"
+
+# Defense Layer A: scrub caller overrides that could bypass daemon or compose
+# file resolution, and lock DOCKER_HOST to the internal socket proxy.
+unset DOCKER_CONTEXT DOCKER_CONFIG COMPOSE_FILE COMPOSE_PATH_SEPARATOR \
+    COMPOSE_PROJECT_DIRECTORY COMPOSE_ENV_FILES DOCKER_TLS_VERIFY \
+    DOCKER_CERT_PATH
+DOCKER_HOST="tcp://docker-socket-proxy:2375"
+export DOCKER_HOST
+
+deny() {
+    printf 'hermes-docker-guard: blocked: %s\n' "$1" >&2
+    exit 126
+}
+
+find_real_docker() {
+    for candidate in /usr/bin/docker /bin/docker; do
+        if [ -x "$candidate" ] \
+            && [ "$candidate" != "$0" ] \
+            && [ "$candidate" != "/usr/local/bin/docker" ] \
+            && [ "$candidate" != "/opt/data/.local/bin/docker" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+require_realpath() {
+    if ! command -v realpath >/dev/null 2>&1; then
+        deny "realpath binary is required for path validation"
+    fi
+}
+
+is_under_apps_root() {
+    target="$1"
+    case "$target" in
+        "${ALLOWED_APPS_ROOT}/"*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+resolve_apps_file() {
+    raw_path="$1"
+    label="$2"
+    [ -n "$raw_path" ] || deny "empty $label path is not permitted"
+    [ "$raw_path" != "-" ] || deny "stdin ('-') is not permitted for $label"
+    require_realpath
+    resolved="$(realpath -e -- "$raw_path" 2>/dev/null)" || deny "$label '$raw_path' does not exist or cannot be resolved"
+    [ -f "$resolved" ] || deny "$label '$raw_path' must be a regular file"
+    if ! is_under_apps_root "$resolved"; then
+        deny "$label '$raw_path' resolves outside ${ALLOWED_APPS_ROOT}/* ('$resolved')"
+    fi
+    printf '%s\n' "$resolved"
+}
+
+resolve_apps_dir() {
+    raw_path="$1"
+    label="$2"
+    [ -n "$raw_path" ] || deny "empty $label path is not permitted"
+    require_realpath
+    resolved="$(realpath -e -- "$raw_path" 2>/dev/null)" || deny "$label '$raw_path' does not exist or cannot be resolved"
+    [ -d "$resolved" ] || deny "$label '$raw_path' must be a directory"
+    if ! is_under_apps_root "$resolved"; then
+        deny "$label '$raw_path' resolves outside ${ALLOWED_APPS_ROOT}/* ('$resolved')"
+    fi
+    printf '%s\n' "$resolved"
+}
+
+scan_compose_file() {
+    compose_path="$1"
+    [ -r "$compose_path" ] || deny "compose file '$compose_path' is not readable"
+    # Strip full-line YAML comments and scan for forbidden host-escape directives.
+    if sed 's/^[[:space:]]*#.*//' "$compose_path" | grep -Eiq \
+        '(privileged[[:space:]]*:|network_mode[[:space:]]*:[[:space:]]*["'\'']?host|pid[[:space:]]*:[[:space:]]*["'\'']?host|ipc[[:space:]]*:[[:space:]]*["'\'']?host|uts[[:space:]]*:[[:space:]]*["'\'']?host|userns_mode[[:space:]]*:[[:space:]]*["'\'']?host|docker\.sock|cap_add[[:space:]]*:|devices[[:space:]]*:|security_opt[[:space:]]*:)'; then
+        deny "compose file '$compose_path' contains a forbidden host-escape directive"
+    fi
+}
+
+is_zero_or_root_token() {
+    tok="$1"
+    case "$tok" in
+        [rR][oO][oO][tT])
+            return 0
+            ;;
+    esac
+    num="${tok#+}"
+    case "$num" in
+        "")
+            return 1
+            ;;
+        *[!0]*)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+is_root_user_spec() {
+    spec="$1"
+    [ -n "$spec" ] || return 0
+    case "$spec" in
+        *:*)
+            user_part="${spec%%:*}"
+            group_part="${spec#*:}"
+            [ -n "$user_part" ] || return 0
+            if is_zero_or_root_token "$user_part"; then
+                return 0
+            fi
+            if [ -n "$group_part" ] && is_zero_or_root_token "$group_part"; then
+                return 0
+            fi
+            return 1
+            ;;
+        *)
+            is_zero_or_root_token "$spec"
+            return $?
+            ;;
+    esac
+}
+
+check_common_dangerous_arg() {
+    arg="$1"
+    next="${2:-}"
+    case "$arg" in
+        --privileged|--privileged=*)
+            deny "flag '$arg' is not permitted"
+            ;;
+        --cap-add|--cap-add=*)
+            deny "flag '$arg' is not permitted"
+            ;;
+        --security-opt|--security-opt=*)
+            deny "flag '$arg' is not permitted"
+            ;;
+        --device|--device=*)
+            deny "flag '$arg' is not permitted"
+            ;;
+        -v|-v*|--volume|--volume=*|--volumes|--mount|--mount=*)
+            deny "volume/mount flag '$arg' is not permitted"
+            ;;
+        -H|-H*|--host|--host=*|--context|--context=*|--config|--config=*)
+            deny "daemon/context override flag '$arg' is not permitted"
+            ;;
+        --pid=host|--net=host|--network=host|--ipc=host|--uts=host|--userns=host)
+            deny "host namespace flag '$arg' is not permitted"
+            ;;
+        --pid|--net|--network|--ipc|--uts|--userns)
+            if [ "$next" = "host" ]; then
+                deny "host namespace '$arg host' is not permitted"
+            fi
+            ;;
+    esac
+}
+
+validate_non_exec_args() {
+    subcmd="$1"
+    shift
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        next="${2:-}"
+        check_common_dangerous_arg "$arg" "$next"
+        case "$subcmd" in
+            compose-logs)
+                # On `compose logs`, `-f` is `--follow`; still block `-f<path>` and all compose path options.
+                case "$arg" in
+                    -f?*)
+                        deny "compose path option '$arg' must appear before the compose subcommand"
+                        ;;
+                    --file|--file=*|--project-directory|--project-directory=*|--env-file|--env-file=*)
+                        deny "compose path option '$arg' must appear before the compose subcommand"
+                        ;;
+                esac
+                ;;
+            compose-*)
+                # Disallow Cobra persistent compose path flags after subcommand so
+                # compose file/dir/env checks cannot be bypassed.
+                case "$arg" in
+                    -f|-f*|--file|--file=*|--project-directory|--project-directory=*|--env-file|--env-file=*)
+                        deny "compose path option '$arg' must appear before the compose subcommand"
+                        ;;
+                esac
+                ;;
+        esac
+        case "$subcmd:$arg" in
+            compose-up:--build|compose-up:--build=*)
+                deny "'--build' is not permitted (image builds are disabled)"
+                ;;
+            compose-down:--rmi|compose-down:--rmi=*)
+                deny "'--rmi' is not permitted on compose down"
+                ;;
+        esac
+        shift
+    done
+}
+
+validate_exec_args() {
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        next="${2:-}"
+        case "$arg" in
+            --)
+                shift
+                break
+                ;;
+            --privileged|--privileged=*|--cap-add|--cap-add=*|--security-opt|--security-opt=*|--device|--device=*|-v|-v*|--volume|--volume=*|--volumes|--mount|--mount=*|-H|-H*|--host|--host=*|--context|--context=*|--config|--config=*)
+                check_common_dangerous_arg "$arg" "$next"
+                ;;
+            -f|-f*|--file|--file=*|--project-directory|--project-directory=*)
+                deny "compose path option '$arg' is not permitted after exec"
+                ;;
+            -u|--user)
+                [ "$#" -ge 2 ] || deny "missing value for '$arg'"
+                if is_root_user_spec "$2"; then
+                    deny "exec as root/UID 0 or GID 0 ('$arg $2') is not permitted"
+                fi
+                shift 2
+                ;;
+            --user=*)
+                val="${arg#--user=}"
+                if is_root_user_spec "$val"; then
+                    deny "exec as root/UID 0 or GID 0 ('$arg') is not permitted"
+                fi
+                shift
+                ;;
+            -u*)
+                val="${arg#-u}"
+                if is_root_user_spec "$val"; then
+                    deny "exec as root/UID 0 or GID 0 ('$arg') is not permitted"
+                fi
+                shift
+                ;;
+            --env-file)
+                [ "$#" -ge 2 ] || deny "missing value for '$arg'"
+                resolve_apps_file "$2" "exec --env-file" >/dev/null
+                shift 2
+                ;;
+            --env-file=*)
+                val="${arg#--env-file=}"
+                resolve_apps_file "$val" "exec --env-file" >/dev/null
+                shift
+                ;;
+            -e|--env|-w|--workdir|--detach-keys|--index)
+                [ "$#" -ge 2 ] || deny "missing value for '$arg'"
+                shift 2
+                ;;
+            --env=*|--workdir=*|--detach-keys=*|--index=*)
+                shift
+                ;;
+            --interactive|--tty|--detach|--no-TTY)
+                shift
+                ;;
+            --*)
+                deny "unsupported or blocked exec flag '$arg'"
+                ;;
+            -*)
+                flags="${arg#-}"
+                [ -n "$flags" ] || deny "invalid flag '-'"
+                case "$flags" in
+                    *[!itdT]*)
+                        deny "unsupported or blocked exec short flag '$arg'"
+                        ;;
+                esac
+                shift
+                ;;
+            *)
+                # Reached container/service positional argument; remaining tokens
+                # are the command executed inside the container.
+                break
+                ;;
+        esac
+    done
+
+    if [ "$#" -lt 1 ]; then
+        deny "exec requires a target container/service and command"
+    fi
+}
+
+validate_compose_args() {
+    has_explicit_file=0
+    project_dir=""
+
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        next="${2:-}"
+        case "$arg" in
+            -f|--file)
+                [ "$#" -ge 2 ] || deny "missing value for compose option '$arg'"
+                resolved_file="$(resolve_apps_file "$2" "compose file")"
+                scan_compose_file "$resolved_file"
+                has_explicit_file=1
+                shift 2
+                ;;
+            --file=*)
+                val="${arg#--file=}"
+                resolved_file="$(resolve_apps_file "$val" "compose file")"
+                scan_compose_file "$resolved_file"
+                has_explicit_file=1
+                shift
+                ;;
+            -f*)
+                val="${arg#-f}"
+                resolved_file="$(resolve_apps_file "$val" "compose file")"
+                scan_compose_file "$resolved_file"
+                has_explicit_file=1
+                shift
+                ;;
+            --project-directory)
+                [ "$#" -ge 2 ] || deny "missing value for compose option '$arg'"
+                project_dir="$(resolve_apps_dir "$2" "compose --project-directory")"
+                shift 2
+                ;;
+            --project-directory=*)
+                val="${arg#--project-directory=}"
+                project_dir="$(resolve_apps_dir "$val" "compose --project-directory")"
+                shift
+                ;;
+            --env-file)
+                [ "$#" -ge 2 ] || deny "missing value for compose option '$arg'"
+                resolve_apps_file "$2" "compose --env-file" >/dev/null
+                shift 2
+                ;;
+            --env-file=*)
+                val="${arg#--env-file=}"
+                resolve_apps_file "$val" "compose --env-file" >/dev/null
+                shift
+                ;;
+            -p|--project-name|--profile|--ansi|--progress)
+                [ "$#" -ge 2 ] || deny "missing value for compose option '$arg'"
+                shift 2
+                ;;
+            -p*|--project-name=*|--profile=*|--ansi=*|--progress=*|--compatibility|--dry-run)
+                shift
+                ;;
+            -*)
+                check_common_dangerous_arg "$arg" "$next"
+                deny "unsupported compose global option '$arg'"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    if [ "$#" -lt 1 ]; then
+        deny "missing compose subcommand (allowed: up, down, ps, logs, exec, config)"
+    fi
+
+    compose_sub="$1"
+    shift
+
+    case "$compose_sub" in
+        up|down|ps|logs|exec|config)
+            ;;
+        *)
+            deny "compose subcommand '$compose_sub' is not permitted (allowed: up, down, ps, logs, exec, config)"
+            ;;
+    esac
+
+    # When no explicit -f/--file was supplied, enforce that the effective project
+    # directory (--project-directory or pwd -P) resolves under /apps/* and
+    # contains at least one valid, clean standard compose file under /apps/*.
+    if [ "$has_explicit_file" -eq 0 ]; then
+        if [ -n "$project_dir" ]; then
+            effective_dir="$project_dir"
+        else
+            effective_dir="$(resolve_apps_dir "$(pwd -P)" "compose working directory")"
+        fi
+
+        found_base=0
+        for fname in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+            candidate="${effective_dir}/${fname}"
+            if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+                resolved_candidate="$(resolve_apps_file "$candidate" "default compose file")"
+                scan_compose_file "$resolved_candidate"
+                found_base=1
+            fi
+        done
+
+        if [ "$found_base" -eq 0 ]; then
+            deny "no standard compose file found in '${effective_dir}' under ${ALLOWED_APPS_ROOT}/*"
+        fi
+
+        # Also validate any auto-loaded override file if present.
+        for ovr in compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml; do
+            candidate="${effective_dir}/${ovr}"
+            if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+                resolved_candidate="$(resolve_apps_file "$candidate" "compose override file")"
+                scan_compose_file "$resolved_candidate"
+            fi
+        done
+    fi
+
+    case "$compose_sub" in
+        up)
+            validate_non_exec_args "compose-up" "$@"
+            ;;
+        down)
+            validate_non_exec_args "compose-down" "$@"
+            ;;
+        ps|logs|config)
+            validate_non_exec_args "compose-$compose_sub" "$@"
+            ;;
+        exec)
+            validate_exec_args "$@"
+            ;;
+    esac
+}
+
+if [ "$#" -lt 1 ]; then
+    deny "missing subcommand (allowed: compose up|down|ps|logs|exec|config; ps|inspect|exec|logs|version)"
+fi
+
+case "$1" in
+    --version)
+        if [ "$#" -ne 1 ]; then
+            deny "unexpected extra arguments with '--version'"
+        fi
+        ;;
+    -*)
+        deny "global flag '$1' before subcommand is not permitted"
+        ;;
+    ps|inspect|logs|version)
+        sub="$1"
+        shift_check() {
+            shift
+            validate_non_exec_args "$sub" "$@"
+        }
+        shift_check "$@"
+        ;;
+    exec)
+        check_exec() {
+            shift
+            validate_exec_args "$@"
+        }
+        check_exec "$@"
+        ;;
+    compose)
+        check_compose() {
+            shift
+            validate_compose_args "$@"
+        }
+        check_compose "$@"
+        ;;
+    *)
+        deny "subcommand '$1' is not permitted (allowed: compose up|down|ps|logs|exec|config; ps|inspect|exec|logs|version)"
+        ;;
+esac
+
+REAL_DOCKER="$(find_real_docker)" || {
+    printf 'hermes-docker-guard: real docker binary not found in /usr/bin or /bin\n' >&2
+    exit 127
+}
+
+exec "$REAL_DOCKER" "$@"
