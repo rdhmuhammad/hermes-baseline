@@ -1,0 +1,283 @@
+# =============================================================================
+# Hermes Agentic Workflow - Baseline Docker Compose Stack
+# Target host: Ubuntu 22.04.05 LTS (4 GB+ RAM, 2+ vCPU, 5 GB+ disk)
+#
+# Usage:
+#   Validate offline:  docker compose --env-file .env.example config
+#   Start baseline:    docker compose up -d
+# =============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Edge Reverse Proxy (File Provider Only - No Raw Docker Socket Mounted)
+  # ---------------------------------------------------------------------------
+  traefik:
+    image: traefik:v3.3
+    profiles: ["traefik"]
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      HERMES_DOMAIN: ${HERMES_DOMAIN:-localhost}
+      TZ: ${TZ:-Asia/Jakarta}
+    ports:
+      - "${TRAEFIK_HTTP_PORT:-80}:80"
+      - "${TRAEFIK_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./config/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./config/traefik/dynamic.yml:/etc/traefik/dynamic/dynamic.yml:ro
+      - traefik-acme:/letsencrypt
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    networks:
+      - hermes-edge
+
+  # ---------------------------------------------------------------------------
+  # Hermes Agent Gateway, Webapp (9120) & OpenAI-Compatible API Server (8642)
+  # Uses official s6-overlay supervision and UID/GID remapping (10000:10000).
+  # ---------------------------------------------------------------------------
+  hermes:
+    image: nousresearch/hermes-agent:latest
+    command: ["gateway", "run"]
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${HERMES_WEBAPP_PORT:-9120}:9120"
+      - "${BIND_IP:-127.0.0.1}:${HERMES_API_PORT:-8642}:8642"
+      # Optional Telegram webhook listener (default mode uses outbound long-polling):
+      # - "${BIND_IP:-127.0.0.1}:8443:8443"
+    volumes:
+      - ./hermes-data:/opt/data
+      - ${HERMES_APPS_DIR:-/apps}:/apps:ro
+      - ./config/hermes/docker-wrapper:/usr/local/bin/docker:ro
+    tmpfs:
+      - /apps/hermes-baseline:ro,size=1m
+    environment:
+      HERMES_HOME: /opt/data
+      HERMES_UID: ${HERMES_UID:-10000}
+      HERMES_GID: ${HERMES_GID:-10000}
+      TZ: ${TZ:-Asia/Jakarta}
+      PATH: /opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/opt/data/.local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
+      API_SERVER_ENABLED: ${API_SERVER_ENABLED:-true}
+      API_SERVER_HOST: 0.0.0.0
+      API_SERVER_PORT: 8642
+      API_SERVER_KEY: ${API_SERVER_KEY:?err}
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-admin}
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:?err}
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${HERMES_DASHBOARD_BASIC_AUTH_SECRET:?err}
+      MCP_GRAFANA_SERVER_TOKEN: ${MCP_GRAFANA_SERVER_TOKEN:?err}
+      OPENAI_API_KEY: ${LITELLM_MASTER_KEY:?err}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_ALLOWED_USERS: ${TELEGRAM_ALLOWED_USERS:-}
+      TELEGRAM_HOME_CHANNEL: ${TELEGRAM_HOME_CHANNEL:-}
+      TELEGRAM_ALLOWED_CHATS: ${TELEGRAM_ALLOWED_CHATS:-}
+      TELEGRAM_GROUP_ALLOWED_CHATS: ${TELEGRAM_GROUP_ALLOWED_CHATS:-}
+      TELEGRAM_GROUP_ALLOWED_USERS: ${TELEGRAM_GROUP_ALLOWED_USERS:-}
+      TELEGRAM_REQUIRE_MENTION: ${TELEGRAM_REQUIRE_MENTION:-}
+      TELEGRAM_OBSERVE_UNMENTIONED_GROUP_MESSAGES: ${TELEGRAM_OBSERVE_UNMENTIONED_GROUP_MESSAGES:-}
+    depends_on:
+      - docker-socket-proxy
+      - litellm
+      - mcp-grafana
+      - mcp-db-toolbox
+      - mcp-db-toolbox-hr
+    networks:
+      - hermes-edge
+      - hermes-mcp
+      - hermes-docker-ctl
+      - nginx_proxy_default
+
+  # ---------------------------------------------------------------------------
+  # LiteLLM Proxy (Unified OpenAI-Compatible Gateway for Gemini/Claude/DeepSeek)
+  # ---------------------------------------------------------------------------
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    command:
+      - "--config"
+      - "/app/config.yaml"
+      - "--port"
+      - "4000"
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./config/litellm/config.yaml:/app/config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?err}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - hermes-mcp
+      - hermes-mcp-egress
+
+  # ---------------------------------------------------------------------------
+  # Read-Only Observability MCP Server (Existing Grafana Viewer Service Account)
+  # ---------------------------------------------------------------------------
+  mcp-grafana:
+    image: grafana/mcp-grafana:latest
+    entrypoint: ["/app/mcp-grafana"]
+    command:
+      - "--transport"
+      - "streamable-http"
+      - "--address"
+      - "0.0.0.0:8000"
+      - "--disable-write"
+      - "--allowed-hosts"
+      - "mcp-grafana,mcp-grafana:8000,localhost,localhost:8000,127.0.0.1,127.0.0.1:8000"
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      GRAFANA_URL: ${GRAFANA_URL:?err}
+      GRAFANA_SERVICE_ACCOUNT_TOKEN: ${GRAFANA_SERVICE_ACCOUNT_TOKEN:-}
+      MCP_GRAFANA_SERVER_TOKEN: ${MCP_GRAFANA_SERVER_TOKEN:?err}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - hermes-mcp
+      - hermes-mcp-egress
+
+  # ---------------------------------------------------------------------------
+  # Google MCP Toolbox for Databases (Read-Only Parameterized SQL Tools)
+  # ---------------------------------------------------------------------------
+  mcp-db-toolbox:
+    image: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:latest
+    command:
+      - "--config"
+      - "/config/tools.yaml"
+      - "--address"
+      - "0.0.0.0"
+      - "--port"
+      - "5000"
+      - "--disable-reload"
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./config/mcp-toolbox/tools.yaml:/config/tools.yaml:ro
+    environment:
+      DB_HOST: ${DB_HOST:?err}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-app_db}
+      DB_READONLY_USER: ${DB_READONLY_USER:-hermes_ro}
+      DB_READONLY_PASSWORD: ${DB_READONLY_PASSWORD:?err}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - hermes-mcp
+      - hermes-mcp-egress
+      - apps
+
+  # ---------------------------------------------------------------------------
+  # Google MCP Toolbox for Databases - HR Instance (Read-Only Parameterized SQL)
+  # ---------------------------------------------------------------------------
+  mcp-db-toolbox-hr:
+    image: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:latest
+    command:
+      - "--config"
+      - "/config/tools.yaml"
+      - "--address"
+      - "0.0.0.0"
+      - "--port"
+      - "5000"
+      - "--disable-reload"
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./config/mcp-toolbox/tools.yaml:/config/tools.yaml:ro
+    environment:
+      DB_HOST: ${DB_HR_HOST:?err}
+      DB_PORT: ${DB_HR_PORT:-5432}
+      DB_NAME: ${DB_HR_NAME:-app_db}
+      DB_READONLY_USER: ${DB_HR_READONLY_USER:-hermes_ro}
+      DB_READONLY_PASSWORD: ${DB_HR_READONLY_PASSWORD:?err}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - hermes-mcp
+      - hermes-mcp-egress
+      - apps
+
+  # ---------------------------------------------------------------------------
+  # Least-Privilege Docker Socket Proxy (Internal Control Plane Only)
+  # ---------------------------------------------------------------------------
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      CONTAINERS: 1
+      NETWORKS: 1
+      IMAGES: 1
+      EXEC: 1
+      LOGS: 1
+      INFO: 1
+      POST: ${DOCKER_PROXY_ALLOW_WRITE:-0}
+      VOLUMES: 0
+      SWARM: 0
+      SECRETS: 0
+      CONFIGS: 0
+      SYSTEM: 0
+      NODES: 0
+      PLUGINS: 0
+      BUILD: 0
+      COMMIT: 0
+      AUTH: 0
+      DISTRIBUTION: 0
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - hermes-docker-ctl
+
+networks:
+  hermes-edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  hermes-mcp:
+    driver: bridge
+    internal: true
+  hermes-mcp-egress:
+    driver: bridge
+  hermes-docker-ctl:
+    driver: bridge
+    internal: true
+  nginx_proxy_default:
+    external: true
+  apps:
+    external: true
+
+volumes:
+  traefik-acme:
