@@ -1,0 +1,71 @@
+# =============================================================================
+# Hermes Agent - Baseline Gateway & MCP Configuration (/opt/data/config.yaml)
+# =============================================================================
+
+model:
+  provider: "openai"
+  default: "gemini-2.5-flash"
+  base_url: "http://litellm:4000/v1"
+
+fallback_providers:
+  - provider: "openai"
+    model: "deepseek-chat"
+    base_url: "http://litellm:4000/v1"
+  - provider: "openai"
+    model: "claude-sonnet-4"
+    base_url: "http://litellm:4000/v1"
+
+kanban:
+  review_dispatch: true
+
+# Automatic idle session reset (8 hours = 480 minutes without a new addressed turn).
+# Core Hermes ignores session_reset unless hermes-session-reset-policy is installed:
+#   docker compose exec hermes hermes plugins install hermes-session-reset-policy
+# Note: in observed groups/channels, unmentioned chatter does not advance the idle clock;
+# optional `carry_over: { enabled: true }` preserves a short redacted tail across resets.
+session_reset:
+  mode: "idle"
+  idle_minutes: 480
+  notify: true
+
+gateway:
+  # Prefix user & observed messages in the model context with send-times (persisted transcripts stay clean).
+  message_timestamps:
+    enabled: true
+
+platforms:
+  telegram:
+    reply_to_mode: "first"
+    guest_mode: false
+    # Require @bot mention, reply to the bot, or /command@bot in authorized groups/channels.
+    # Private DMs work directly without typing /start.
+    require_mention: true
+    exclusive_bot_mentions: true
+    # Passively record unmentioned chatter in allowlisted group_allowed_chats into the shared
+    # session transcript (0 LLM tokens while observing; attachments cached without inline vision tokens)
+    # and prepend it as context-only history when the bot is later tagged.
+    observe_unmentioned_group_messages: true
+
+webapp:
+  enabled: true
+  host: "0.0.0.0"
+  port: 9120
+  # Update to https://hermes.<HERMES_DOMAIN> once Traefik TLS is enabled.
+  public_url: "http://localhost:9120"
+
+dashboard:
+  # Must match `hermes-edge` (172.30.0.0/24) and `nginx_proxy_default` (172.20.0.0/16).
+  # Hermes intentionally rejects wildcards (`*`) and `0.0.0.0/0`.
+  trusted_proxies:
+    - "172.30.0.0/24"
+    - "172.20.0.0/16"
+
+mcp_servers:
+  grafana:
+    url: "http://mcp-grafana:8000/mcp"
+    headers:
+      Authorization: "Bearer ${MCP_GRAFANA_SERVER_TOKEN}"
+  database:
+    url: "http://mcp-db-toolbox:5000/mcp"
+  database_hr:
+    url: "http://mcp-db-toolbox-hr:5000/mcp"
