@@ -1,0 +1,27 @@
+# Root secrets and local overrides
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+
+# Hermes runtime state and secrets (keep seeded baseline templates tracked)
+hermes-data/.env
+hermes-data/.env.*
+!hermes-data/.env.example
+hermes-data/state.db*
+hermes-data/logs/
+hermes-data/cache/
+hermes-data/sessions/
+hermes-data/installs/
+hermes-data/auth.json
+hermes-data/webapp/
+hermes-data/tmp/
+hermes-data/.local/
+
+# Local OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
