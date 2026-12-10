@@ -1,0 +1,158 @@
+# =============================================================================
+# Google MCP Toolbox for Databases - Baseline Read-Only Diagnostic Tools
+# =============================================================================
+# TEMPLATE NOTICE:
+# All tools below are baseline SELECT-only PostgreSQL diagnostic queries backed
+# by the read-only `hermes_ro` database role (`default_transaction_read_only=on`,
+# `statement_timeout=15s`). Customize or add domain-specific read-only tools as
+# needed; never add DDL/DML statements to this baseline file.
+# =============================================================================
+
+sources:
+  app-postgres-readonly:
+    kind: postgres
+    host: ${DB_HOST}
+    port: ${DB_PORT:5432}
+    database: ${DB_NAME:app_db}
+    user: ${DB_READONLY_USER:hermes_ro}
+    password: ${DB_READONLY_PASSWORD}
+
+tools:
+  list-tables:
+    kind: postgres-sql
+    source: app-postgres-readonly
+    description: |
+      Baseline read-only diagnostic tool. Lists base tables and views in a
+      PostgreSQL schema (default example: 'public'), capped at 100 entries.
+    parameters:
+      - name: schema_name
+        type: string
+        description: Target schema name to inspect (for example, 'public').
+    statement: |
+      SELECT
+        table_schema,
+        table_name,
+        table_type
+      FROM information_schema.tables
+      WHERE table_schema = $1
+      ORDER BY table_name
+      LIMIT 100;
+
+  describe-table-columns:
+    kind: postgres-sql
+    source: app-postgres-readonly
+    description: |
+      Baseline read-only diagnostic tool. Returns column names, data types,
+      nullability, and ordinal positions for a specified schema and table.
+    parameters:
+      - name: schema_name
+        type: string
+        description: Schema containing the table (for example, 'public').
+      - name: table_name
+        type: string
+        description: Exact table name to inspect.
+    statement: |
+      SELECT
+        ordinal_position,
+        column_name,
+        data_type,
+        is_nullable,
+        column_default
+      FROM information_schema.columns
+      WHERE table_schema = $1
+        AND table_name = $2
+      ORDER BY ordinal_position
+      LIMIT 200;
+
+  inspect-active-queries:
+    kind: postgres-sql
+    source: app-postgres-readonly
+    description: |
+      Baseline read-only diagnostic tool. Lists active (non-idle) PostgreSQL
+      sessions from pg_stat_activity running at least min_duration_seconds,
+      ordered by longest duration first.
+    parameters:
+      - name: min_duration_seconds
+        type: integer
+        description: Minimum query runtime in seconds (use 0 to list all active queries).
+    statement: |
+      SELECT
+        pid,
+        usename,
+        application_name,
+        state,
+        wait_event_type,
+        wait_event,
+        query_start,
+        ROUND(EXTRACT(EPOCH FROM (now() - query_start))::numeric, 2) AS duration_seconds,
+        LEFT(query, 500) AS query_preview
+      FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND pid <> pg_backend_pid()
+        AND state <> 'idle'
+        AND query_start IS NOT NULL
+        AND EXTRACT(EPOCH FROM (now() - query_start)) >= $1
+      ORDER BY duration_seconds DESC
+      LIMIT 50;
+
+  inspect-table-row-estimates:
+    kind: postgres-sql
+    source: app-postgres-readonly
+    description: |
+      Baseline read-only diagnostic tool. Reads estimated live/dead tuples,
+      sequential vs. index scans, and autovacuum/autoanalyze stats from
+      pg_stat_user_tables for a given schema.
+    parameters:
+      - name: schema_name
+        type: string
+        description: Schema name to inspect (for example, 'public').
+      - name: row_limit
+        type: integer
+        description: Maximum number of tables to return (clamped between 1 and 200).
+    statement: |
+      SELECT
+        schemaname,
+        relname AS table_name,
+        n_live_tup AS estimated_live_rows,
+        n_dead_tup AS estimated_dead_rows,
+        seq_scan,
+        idx_scan,
+        last_autovacuum,
+        last_autoanalyze
+      FROM pg_stat_user_tables
+      WHERE schemaname = $1
+      ORDER BY n_live_tup DESC, relname ASC
+      LIMIT LEAST(GREATEST($2, 1), 200);
+
+  inspect-database-size-summary:
+    kind: postgres-sql
+    source: app-postgres-readonly
+    description: |
+      Baseline read-only diagnostic tool. Reports top 50 largest tables and
+      their index/total sizes in a given schema for capacity triage.
+    parameters:
+      - name: schema_name
+        type: string
+        description: Schema name to inspect (for example, 'public').
+    statement: |
+      SELECT
+        n.nspname AS schema_name,
+        c.relname AS table_name,
+        pg_size_pretty(pg_relation_size(c.oid)) AS table_size,
+        pg_size_pretty(pg_indexes_size(c.oid)) AS index_size,
+        pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size,
+        pg_total_relation_size(c.oid) AS total_bytes
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind IN ('r', 'p')
+      ORDER BY pg_total_relation_size(c.oid) DESC
+      LIMIT 50;
+
+toolsets:
+  readonly_diagnostics:
+    - list-tables
+    - describe-table-columns
+    - inspect-active-queries
+    - inspect-table-row-estimates
+    - inspect-database-size-summary
