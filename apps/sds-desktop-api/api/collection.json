@@ -1,0 +1,106 @@
+{
+  "info": {
+    "name": "sds-desktop-api (Baseline Example Template)",
+    "description": "Example Postman v2.1 API collection template for Hermes api-runner skill. Replace endpoints and variable names with your real service specification. Never commit real tokens.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "SDS_DESKTOP_API_BASE_URL",
+      "value": "{{SDS_DESKTOP_API_BASE_URL}}"
+    },
+    {
+      "key": "SDS_DESKTOP_API_TOKEN",
+      "value": "{{SDS_DESKTOP_API_TOKEN}}"
+    }
+  ],
+  "item": [
+    {
+      "name": "Health Check (Read-Only)",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Accept",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{SDS_DESKTOP_API_BASE_URL}}/health",
+          "host": [
+            "{{SDS_DESKTOP_API_BASE_URL}}"
+          ],
+          "path": [
+            "health"
+          ]
+        },
+        "description": "Baseline read-only health check. Safe for automated triage."
+      }
+    },
+    {
+      "name": "Service Status (Read-Only)",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Accept",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{SDS_DESKTOP_API_TOKEN}}"
+          }
+        ],
+        "url": {
+          "raw": "{{SDS_DESKTOP_API_BASE_URL}}/api/v1/status",
+          "host": [
+            "{{SDS_DESKTOP_API_BASE_URL}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "status"
+          ]
+        },
+        "description": "Baseline read-only authenticated status check. Load SDS_DESKTOP_API_TOKEN silently from /opt/data/.env."
+      }
+    },
+    {
+      "name": "Trigger Sync Job (Write - Requires Explicit Approval)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Accept",
+            "value": "application/json"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{SDS_DESKTOP_API_TOKEN}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"incremental\",\n  \"dryRun\": true\n}"
+        },
+        "url": {
+          "raw": "{{SDS_DESKTOP_API_BASE_URL}}/api/v1/jobs/sync",
+          "host": [
+            "{{SDS_DESKTOP_API_BASE_URL}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "jobs",
+            "sync"
+          ]
+        },
+        "description": "Example state-changing POST endpoint. api-runner MUST ask for explicit user confirmation before executing."
+      }
+    }
+  ]
+}
